@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: '24 1-23/6 * * *'
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   check-precommit-release-and-release:
     name: "Check pre-commit release and build if necessary"
@@ -12,31 +16,31 @@ jobs:
     permissions:
       contents: write
       packages: write
-      attestations: write
       id-token: write
     steps:
       - name: Check out repository code
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Get pre-commit release
         id: retrieve-release
+        env:
+          # Unauthenticated API calls share a 60 req/h quota per runner IP and fail intermittently
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          PRECOMMIT_LATEST="$(curl -s https://api.github.com/repos/pre-commit/pre-commit/releases/latest | jq -r .tag_name)"
-          [ "$PRECOMMIT_LATEST" = "null" ] && echo "Bad release version: $PRECOMMIT_LATEST" && exit 1
+          PRECOMMIT_LATEST="$(gh api repos/pre-commit/pre-commit/releases/latest --jq .tag_name)"
+          [ -z "$PRECOMMIT_LATEST" ] && echo "Bad release version: '$PRECOMMIT_LATEST'" && exit 1
           git fetch --tags
-          [ -e ./.git/refs/tags/"$PRECOMMIT_LATEST" ] && exit 0
+          git rev-parse -q --verify "refs/tags/$PRECOMMIT_LATEST" >/dev/null && exit 0
           sed -i "s/^pre-commit==.*/pre-commit==$PRECOMMIT_LATEST/" requirements.txt
           grep -qxF "pre-commit==$PRECOMMIT_LATEST" requirements.txt
-          echo BUILD_REQUIRED=y >>$GITHUB_ENV
-          echo PRECOMMIT_LATEST=$PRECOMMIT_LATEST >>$GITHUB_ENV
+          echo "BUILD_REQUIRED=y" >>"$GITHUB_ENV"
+          echo "PRECOMMIT_LATEST=$PRECOMMIT_LATEST" >>"$GITHUB_ENV"
           git config user.name "GitHub Actions Bot"
           git config user.email "<>"
           git add requirements.txt
           git commit -m "Set pre-commit version to $PRECOMMIT_LATEST"
-          git tag $PRECOMMIT_LATEST
-          git push origin
-          git push --tags
+          git tag "$PRECOMMIT_LATEST"
 
       - name: Check Docker Hub cred defined
         if: env.BUILD_REQUIRED == 'y'
@@ -45,16 +49,20 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          echo DOCKER_CREDS_DEFINED=$([ -z "$DOCKERHUB_USERNAME" -o -z "DOCKERHUB_TOKEN" ] && echo n || echo y) >>$GITHUB_ENV
-          echo PROJECT_NAME=${GITHUB_REPOSITORY##*/} >>$GITHUB_OUTPUT
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "DOCKER_CREDS_DEFINED=n" >>"$GITHUB_ENV"
+          else
+            echo "DOCKER_CREDS_DEFINED=y" >>"$GITHUB_ENV"
+          fi
+          echo "PROJECT_NAME=${GITHUB_REPOSITORY##*/}" >>"$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         if: env.DOCKER_CREDS_DEFINED == 'y'
-        uses: docker/setup-buildx-action@v2
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to Docker Hub
         if: env.DOCKER_CREDS_DEFINED == 'y'
-        uses: docker/login-action@v2
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -62,14 +70,16 @@ jobs:
 
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v2
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Quay.io
-        uses: docker/login-action@v2
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: quay.io
           username: ${{ secrets.QUAYIO_ROBOT_ACCOUNTNAME }}
@@ -77,7 +87,8 @@ jobs:
 
       - name: Build and push
         if: env.DOCKER_CREDS_DEFINED == 'y'
-        uses: docker/build-push-action@v3
+        id: build-base
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: base
@@ -92,7 +103,8 @@ jobs:
 
       - name: Build and push (node)
         if: env.DOCKER_CREDS_DEFINED == 'y'
-        uses: docker/build-push-action@v3
+        id: build-node
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: node
@@ -104,3 +116,35 @@ jobs:
             quay.io/${{ secrets.QUAYIO_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}:${{ env.PRECOMMIT_LATEST }}-node
             ghcr.io/${{ github.repository }}:latest-node
             ghcr.io/${{ github.repository }}:${{ env.PRECOMMIT_LATEST }}-node
+
+      - name: Install cosign
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify images
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        env:
+          DIGEST_BASE: ${{ steps.build-base.outputs.digest }}
+          DIGEST_NODE: ${{ steps.build-node.outputs.digest }}
+          DOCKERHUB_REPO: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}
+          QUAY_REPO: quay.io/${{ secrets.QUAYIO_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}
+          GHCR_REPO: ghcr.io/${{ github.repository }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          refs=()
+          for digest in "$DIGEST_BASE" "$DIGEST_NODE"; do
+            [[ -n "$digest" ]] || { echo "Missing image digest" >&2; exit 1; }
+            for repo in "$DOCKERHUB_REPO" "$QUAY_REPO" "$GHCR_REPO"; do
+              refs+=("$repo@$digest")
+            done
+          done
+          cosign sign --yes --recursive "${refs[@]}"
+          cosign verify --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${refs[@]}" >/dev/null
+
+      # Pushed last and atomically: a failed build, signature or push leaves the tag absent, so the next run retries
+      - name: Push release commit and tag
+        if: env.BUILD_REQUIRED == 'y'
+        run: git push --atomic origin "HEAD:$GITHUB_REF" "refs/tags/$PRECOMMIT_LATEST"
