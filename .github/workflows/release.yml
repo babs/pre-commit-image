@@ -16,7 +16,6 @@ jobs:
     permissions:
       contents: write
       packages: write
-      attestations: write
       id-token: write
     steps:
       - name: Check out repository code
@@ -42,8 +41,6 @@ jobs:
           git add requirements.txt
           git commit -m "Set pre-commit version to $PRECOMMIT_LATEST"
           git tag "$PRECOMMIT_LATEST"
-          git push origin
-          git push --tags
 
       - name: Check Docker Hub cred defined
         if: env.BUILD_REQUIRED == 'y'
@@ -90,6 +87,7 @@ jobs:
 
       - name: Build and push
         if: env.DOCKER_CREDS_DEFINED == 'y'
+        id: build-base
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -105,6 +103,7 @@ jobs:
 
       - name: Build and push (node)
         if: env.DOCKER_CREDS_DEFINED == 'y'
+        id: build-node
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -117,3 +116,35 @@ jobs:
             quay.io/${{ secrets.QUAYIO_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}:${{ env.PRECOMMIT_LATEST }}-node
             ghcr.io/${{ github.repository }}:latest-node
             ghcr.io/${{ github.repository }}:${{ env.PRECOMMIT_LATEST }}-node
+
+      - name: Install cosign
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify images
+        if: env.DOCKER_CREDS_DEFINED == 'y'
+        env:
+          DIGEST_BASE: ${{ steps.build-base.outputs.digest }}
+          DIGEST_NODE: ${{ steps.build-node.outputs.digest }}
+          DOCKERHUB_REPO: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}
+          QUAY_REPO: quay.io/${{ secrets.QUAYIO_USERNAME }}/${{ steps.docker-stuff.outputs.PROJECT_NAME }}
+          GHCR_REPO: ghcr.io/${{ github.repository }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          refs=()
+          for digest in "$DIGEST_BASE" "$DIGEST_NODE"; do
+            [[ -n "$digest" ]] || { echo "Missing image digest" >&2; exit 1; }
+            for repo in "$DOCKERHUB_REPO" "$QUAY_REPO" "$GHCR_REPO"; do
+              refs+=("$repo@$digest")
+            done
+          done
+          cosign sign --yes --recursive "${refs[@]}"
+          cosign verify --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${refs[@]}" >/dev/null
+
+      # Pushed last and atomically: a failed build, signature or push leaves the tag absent, so the next run retries
+      - name: Push release commit and tag
+        if: env.BUILD_REQUIRED == 'y'
+        run: git push --atomic origin "HEAD:$GITHUB_REF" "refs/tags/$PRECOMMIT_LATEST"
