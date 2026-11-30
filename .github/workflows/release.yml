@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: '24 1-23/6 * * *'
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   check-precommit-release-and-release:
     name: "Check pre-commit release and build if necessary"
@@ -28,16 +32,16 @@ jobs:
           PRECOMMIT_LATEST="$(gh api repos/pre-commit/pre-commit/releases/latest --jq .tag_name)"
           [ -z "$PRECOMMIT_LATEST" ] && echo "Bad release version: '$PRECOMMIT_LATEST'" && exit 1
           git fetch --tags
-          [ -e ./.git/refs/tags/"$PRECOMMIT_LATEST" ] && exit 0
+          git rev-parse -q --verify "refs/tags/$PRECOMMIT_LATEST" >/dev/null && exit 0
           sed -i "s/^pre-commit==.*/pre-commit==$PRECOMMIT_LATEST/" requirements.txt
           grep -qxF "pre-commit==$PRECOMMIT_LATEST" requirements.txt
-          echo BUILD_REQUIRED=y >>$GITHUB_ENV
-          echo PRECOMMIT_LATEST=$PRECOMMIT_LATEST >>$GITHUB_ENV
+          echo "BUILD_REQUIRED=y" >>"$GITHUB_ENV"
+          echo "PRECOMMIT_LATEST=$PRECOMMIT_LATEST" >>"$GITHUB_ENV"
           git config user.name "GitHub Actions Bot"
           git config user.email "<>"
           git add requirements.txt
           git commit -m "Set pre-commit version to $PRECOMMIT_LATEST"
-          git tag $PRECOMMIT_LATEST
+          git tag "$PRECOMMIT_LATEST"
           git push origin
           git push --tags
 
@@ -48,8 +52,12 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          echo DOCKER_CREDS_DEFINED=$([ -z "$DOCKERHUB_USERNAME" -o -z "DOCKERHUB_TOKEN" ] && echo n || echo y) >>$GITHUB_ENV
-          echo PROJECT_NAME=${GITHUB_REPOSITORY##*/} >>$GITHUB_OUTPUT
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "DOCKER_CREDS_DEFINED=n" >>"$GITHUB_ENV"
+          else
+            echo "DOCKER_CREDS_DEFINED=y" >>"$GITHUB_ENV"
+          fi
+          echo "PROJECT_NAME=${GITHUB_REPOSITORY##*/}" >>"$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         if: env.DOCKER_CREDS_DEFINED == 'y'
@@ -65,6 +73,7 @@ jobs:
 
 
       - name: Login to GitHub Container Registry
+        if: env.DOCKER_CREDS_DEFINED == 'y'
         uses: docker/login-action@v2
         with:
           registry: ghcr.io
@@ -72,6 +81,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Quay.io
+        if: env.DOCKER_CREDS_DEFINED == 'y'
         uses: docker/login-action@v2
         with:
           registry: quay.io
