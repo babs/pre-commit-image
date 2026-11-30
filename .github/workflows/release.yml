@@ -20,10 +20,13 @@ jobs:
 
       - name: Get pre-commit release
         id: retrieve-release
+        env:
+          # Unauthenticated API calls share a 60 req/h quota per runner IP and fail intermittently
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          PRECOMMIT_LATEST="$(curl -s https://api.github.com/repos/pre-commit/pre-commit/releases/latest | jq -r .tag_name)"
-          [ "$PRECOMMIT_LATEST" = "null" ] && echo "Bad release version: $PRECOMMIT_LATEST" && exit 1
+          PRECOMMIT_LATEST="$(gh api repos/pre-commit/pre-commit/releases/latest --jq .tag_name)"
+          [ -z "$PRECOMMIT_LATEST" ] && echo "Bad release version: '$PRECOMMIT_LATEST'" && exit 1
           git fetch --tags
           [ -e ./.git/refs/tags/"$PRECOMMIT_LATEST" ] && exit 0
           sed -i "s/^pre-commit==.*/pre-commit==$PRECOMMIT_LATEST/" requirements.txt
